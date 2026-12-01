@@ -12,6 +12,12 @@ import {
 } from '../integrations/openfoodfacts/openFoodFactsService.js';
 import { PARTIAL_SERVING_DATA } from '../utils/foodRanking.js';
 import { withOpenFoodFactsProductReadPermit } from '../services/openFoodFactsProductReadRateLimitService.js';
+import { log } from '../config/logging.js';
+
+vi.mock('../config/logging.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../config/logging.js')>()),
+  log: vi.fn(),
+}));
 
 vi.mock('../integrations/openfoodfacts/openFoodFactsAuth.js', () => ({
   resolveOpenFoodFactsProvider: vi.fn(),
@@ -1617,8 +1623,12 @@ describe('openFoodFactsService', () => {
       );
 
       it('drops a hit when the product-read permit is busy', async () => {
+        // Same shape as OpenFoodFactsProductReadRateLimitError (the module is mocked).
         vi.mocked(withOpenFoodFactsProductReadPermit).mockRejectedValue(
-          Object.assign(new Error('busy'), { status: 429 })
+          Object.assign(new Error('busy'), {
+            code: 'OPENFOODFACTS_PRODUCT_READ_RATE_LIMIT',
+            status: 429,
+          })
         );
         routeFetch({
           hits: [indexHit('waiting'), indexHit('indexed', NUTRITION)],
@@ -1631,6 +1641,29 @@ describe('openFoodFactsService', () => {
           'indexed',
         ]);
         expect(productRequests()).toEqual([]);
+        const skipped = vi
+          .mocked(log)
+          .mock.calls.filter(([, message]) =>
+            String(message).includes('search lookup of "waiting" skipped')
+          );
+        expect(skipped.map(([level]) => level)).toEqual(['debug']);
+      });
+
+      it('logs a failed lookup as a warning', async () => {
+        routeFetch({
+          hits: [indexHit('broken'), indexHit('indexed', NUTRITION)],
+          bulk: null,
+          lookup: async () => ({ ok: false, status: 500 }),
+        });
+
+        await searchOpenFoodFacts('arista');
+
+        const skipped = vi
+          .mocked(log)
+          .mock.calls.filter(([, message]) =>
+            String(message).includes('search lookup of "broken" skipped')
+          );
+        expect(skipped.map(([level]) => level)).toEqual(['warn']);
       });
 
       it.each([
