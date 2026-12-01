@@ -1578,7 +1578,7 @@ describe('openFoodFactsService', () => {
           ]);
           expect(productRequests()).toEqual(['slow']);
           expect(lookupTimeouts).toHaveLength(1);
-          expect(lookupTimeouts[0]).toBeGreaterThan(3_000);
+          expect(lookupTimeouts[0]).toBeGreaterThanOrEqual(3_990);
           expect(lookupTimeouts[0]).toBeLessThanOrEqual(4_000);
         } finally {
           timeoutSpy.mockRestore();
@@ -1631,6 +1631,145 @@ describe('openFoodFactsService', () => {
           'indexed',
         ]);
         expect(productRequests()).toEqual([]);
+      });
+
+      describe('sibling barcode form', () => {
+        const UPC_A = '123456789012';
+        const EAN_13 = '0123456789012';
+        const notFound = { ok: false, status: 404 };
+
+        it.each([
+          ['an HTTP 404', async () => notFound],
+          [
+            'a not-found body',
+            async () =>
+              json({ status: 0, status_verbose: 'product not found' }),
+          ],
+        ])(
+          'looks up the sibling form after %s and keeps the hit',
+          async (_case, primaryAnswer) => {
+            routeFetch({
+              hits: [indexHit(UPC_A)],
+              bulk: null,
+              lookup: async (code) =>
+                code === UPC_A
+                  ? primaryAnswer()
+                  : json({ status: 1, product: fullRecord(code) }),
+            });
+
+            const result = await searchOpenFoodFacts('arista');
+
+            expect(productRequests()).toEqual([UPC_A, EAN_13]);
+            expect(result.products.map((product) => product.code)).toEqual([
+              EAN_13,
+            ]);
+          }
+        );
+
+        it('tries the sibling inside the same 4 second budget', async () => {
+          const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+          const lookupTimeouts: number[] = [];
+          const timeoutSpy = vi
+            .spyOn(AbortSignal, 'timeout')
+            .mockImplementation((ms: number) => {
+              if (ms <= 4_000) lookupTimeouts.push(ms);
+              return realTimeout(ms);
+            });
+          try {
+            routeFetch({
+              hits: [indexHit(UPC_A)],
+              bulk: null,
+              lookup: async (code) => {
+                if (code === UPC_A) {
+                  await new Promise((resolve) => setTimeout(resolve, 30));
+                  return notFound;
+                }
+                return json({ status: 1, product: fullRecord(code) });
+              },
+            });
+
+            await searchOpenFoodFacts('arista');
+
+            expect(lookupTimeouts).toHaveLength(2);
+            expect(lookupTimeouts[0]).toBeLessThanOrEqual(4_000);
+            // The sibling gets only what the first request left.
+            expect(lookupTimeouts[1]).toBeLessThanOrEqual(
+              lookupTimeouts[0] - 25
+            );
+          } finally {
+            timeoutSpy.mockRestore();
+          }
+        });
+
+        it.each([
+          [
+            'a found record without nutrition',
+            async (code: string) =>
+              json({ status: 1, product: fullRecord(code, {}) }),
+          ],
+          ['an HTTP 500', async () => ({ ok: false, status: 500 })],
+        ])('does not try the sibling after %s', async (_case, lookup) => {
+          routeFetch({ hits: [indexHit(UPC_A)], bulk: null, lookup });
+
+          const result = await searchOpenFoodFacts('arista');
+
+          expect(productRequests()).toEqual([UPC_A]);
+          expect(result.products).toEqual([]);
+        });
+
+        it('counts both forms as one of the 5 lookups', async () => {
+          const codes = ['1', '2', '3', '4', '5', '6'].map((digit) =>
+            `${digit}`.repeat(12)
+          );
+          routeFetch({
+            hits: codes.map((code) => indexHit(code)),
+            bulk: null,
+            lookup: async () => notFound,
+          });
+
+          const result = await searchOpenFoodFacts('arista');
+
+          const requested = productRequests();
+          expect(requested).toHaveLength(10);
+          expect(requested).not.toContain(codes[5]);
+          expect(requested).not.toContain(`0${codes[5]}`);
+          expect(result.products).toEqual([]);
+        });
+      });
+
+      it('sends lookups without the session cookie and never invalidates it', async () => {
+        vi.mocked(resolveOpenFoodFactsProvider).mockResolvedValue({
+          session: 'SESS_TOKEN',
+          baseUrl: DEFAULT_OFF_BASE_URL,
+        } as Awaited<ReturnType<typeof resolveOpenFoodFactsProvider>>);
+        routeFetch({
+          hits: [indexHit('signed-in'), indexHit('indexed', NUTRITION)],
+          bulk: [],
+          lookup: async () => ({ ok: false, status: 503 }),
+        });
+
+        const result = await searchOpenFoodFacts(
+          'arista',
+          1,
+          'en',
+          'user-A',
+          'prov-1'
+        );
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'indexed',
+        ]);
+        const lookupCalls = fetchMock.mock.calls.filter(([url]) =>
+          PRODUCT_URL.test(String(url))
+        );
+        // The session is live: the bulk fetch still carries it.
+        const bulkCall = fetchMock.mock.calls.find(([url]) =>
+          String(url).includes('/api/v2/search?code=')
+        );
+        expect(bulkCall?.[1].headers.Cookie).toBe('session=SESS_TOKEN');
+        expect(lookupCalls).toHaveLength(1);
+        expect(lookupCalls[0][1].headers.Cookie).toBeUndefined();
+        expect(invalidateOpenFoodFactsSession).not.toHaveBeenCalled();
       });
     });
   });

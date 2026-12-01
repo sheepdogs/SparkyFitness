@@ -547,9 +547,10 @@ async function runWithConcurrency<T>(
 }
 
 /**
- * Fetches one search hit's full record by code. Any failure (HTTP error,
- * timeout, a busy product-read permit, a bad body) answers null so the hit is
- * dropped and the search goes on.
+ * Fetches one search hit's full record by code, then by its UPC-A/EAN-13
+ * sibling when the first form is not found, all within one lookup timeout.
+ * Any failure (HTTP error, timeout, a busy product-read permit, a bad body)
+ * answers null so the hit is dropped and the search goes on.
  */
 async function lookupSearchHitByCode(
   code: string,
@@ -562,29 +563,48 @@ async function lookupSearchHitByCode(
     baseUrl: string;
   }
 ): Promise<OffProduct | null> {
+  const deadline = Date.now() + OFF_SEARCH_LOOKUP_TIMEOUT_MS;
   try {
-    const response = await fetchOpenFoodFacts(
-      `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(code)}.json?fields=${fieldsParam}&lc=${language}`,
-      {
-        ...requestContext,
-        timeoutMs: OFF_SEARCH_LOOKUP_TIMEOUT_MS,
-        rateLimitProductRead: true,
-      }
-    );
-    if (!response.ok) {
-      throw new Error(
-        `OpenFoodFacts product lookup failed (HTTP ${response.status})`
+    // Product Opener may store the product under the sibling barcode form
+    // that Search-a-licious did not index, as the bulk fetch allows for.
+    for (const lookupCode of [code, ...offCodeAliases(code)]) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const response = await fetchOpenFoodFacts(
+        `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(lookupCode)}.json?fields=${fieldsParam}&lc=${language}`,
+        {
+          ...requestContext,
+          // A background read must not invalidate the person's Open Food
+          // Facts session on a 429/5xx; product reads need no session.
+          sessionCookie: null,
+          timeoutMs: remainingMs,
+          rateLimitProductRead: true,
+        }
       );
-    }
-    const data: unknown = await response.json();
-    if (isRecord(data) && data.status === 1 && isRecord(data.product)) {
-      const product = data.product as OffProduct;
-      if (hasUsableOffCoreNutrition(product)) return product;
+      if (response.status === 404) continue;
+      if (!response.ok) {
+        throw new Error(
+          `OpenFoodFacts product lookup failed (HTTP ${response.status})`
+        );
+      }
+      const data: unknown = await response.json();
+      if (isRecord(data) && data.status === 1 && isRecord(data.product)) {
+        const product = data.product as OffProduct;
+        return hasUsableOffCoreNutrition(product) ? product : null;
+      }
     }
   } catch (error) {
-    log('warn', `OpenFoodFacts search lookup of "${code}" skipped:`, error);
+    // A busy permit is expected while another product read holds it.
+    const level = isProductReadRateLimitError(error) ? 'debug' : 'warn';
+    log(level, `OpenFoodFacts search lookup of "${code}" skipped:`, error);
   }
   return null;
+}
+
+function isProductReadRateLimitError(error: unknown): boolean {
+  return (
+    isRecord(error) && error.code === 'OPENFOODFACTS_PRODUCT_READ_RATE_LIMIT'
+  );
 }
 
 /** Builds pagination that respects inexact counts and the 10,000-hit window. */
