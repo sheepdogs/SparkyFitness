@@ -11,7 +11,16 @@ import {
   searchOpenFoodFactsByBarcodeFields,
 } from '../integrations/openfoodfacts/openFoodFactsService.js';
 import { PARTIAL_SERVING_DATA } from '../utils/foodRanking.js';
-import { withOpenFoodFactsProductReadPermit } from '../services/openFoodFactsProductReadRateLimitService.js';
+import {
+  OpenFoodFactsProductReadRateLimitError,
+  withOpenFoodFactsProductReadPermit,
+} from '../services/openFoodFactsProductReadRateLimitService.js';
+import { log } from '../config/logging.js';
+
+vi.mock('../config/logging.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../config/logging.js')>()),
+  log: vi.fn(),
+}));
 
 vi.mock('../integrations/openfoodfacts/openFoodFactsAuth.js', () => ({
   resolveOpenFoodFactsProvider: vi.fn(),
@@ -19,18 +28,24 @@ vi.mock('../integrations/openfoodfacts/openFoodFactsAuth.js', () => ({
   resolveOffFetch: vi.fn(async () => fetch),
   DEFAULT_OFF_BASE_URL: 'https://world.openfoodfacts.org',
 }));
-vi.mock('../services/openFoodFactsProductReadRateLimitService.js', () => ({
-  OPENFOODFACTS_INTERACTIVE_PRODUCT_READ_MAX_WAIT_MS: 5_250,
-  withOpenFoodFactsProductReadPermit: vi.fn(
-    (operation: () => Promise<unknown>) => operation()
-  ),
-}));
+vi.mock(
+  '../services/openFoodFactsProductReadRateLimitService.js',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('../services/openFoodFactsProductReadRateLimitService.js')
+    >()),
+    withOpenFoodFactsProductReadPermit: vi.fn(
+      (operation: () => Promise<unknown>) => operation()
+    ),
+  })
+);
 
 const fetchMock = vi.fn();
 global.fetch = fetchMock;
 const EXPLICIT_ZERO_CORE_NUTRITION = { 'energy-kcal_100g': 0 };
 const SEARCH_A_LICIOUS_URL = 'https://search.openfoodfacts.org/search';
-const CORE_NUTRITION_SEARCH_CLAUSE =
+// The filter searches used to send; #3905 removed it from every query.
+const PREVIOUS_NUTRITION_SEARCH_CLAUSE =
   '((nutriments.energy-kcal_100g:* OR nutriments.energy-kj_100g:* OR nutriments.proteins_100g:* OR nutriments.carbohydrates_100g:* OR nutriments.fat_100g:*) OR (serving_quantity:[0.000001 TO *] AND nutrition_data_per:serving))';
 // Fields the public Search-a-licious index has, as of issue #3760.
 const INDEXED_SEARCH_FIELDS = new Set([
@@ -52,8 +67,6 @@ const queryFieldNames = (query: string) =>
       (match) => match[1]
     )
   );
-/** The nutrition clause the server appends after the free text. */
-const nutritionClauseOf = (query: string) => query.slice(query.indexOf('(('));
 
 describe('openFoodFactsService', () => {
   beforeEach(() => {
@@ -105,7 +118,7 @@ describe('openFoodFactsService', () => {
       const request = fetch.mock.calls[0][1];
       expect(JSON.parse(request.body)).toEqual(
         expect.objectContaining({
-          q: 'whole milk ((nutriments.energy-kcal_100g:* OR nutriments.energy-kj_100g:* OR nutriments.proteins_100g:* OR nutriments.carbohydrates_100g:* OR nutriments.fat_100g:*) OR (serving_quantity:[0.000001 TO *] AND nutrition_data_per:serving))',
+          q: 'whole milk',
           page: 2,
           page_size: 12,
           boost_phrase: true,
@@ -120,48 +133,20 @@ describe('openFoodFactsService', () => {
       });
     });
 
-    it('names only fields the public Search-a-licious index has', async () => {
+    it('sends the free text alone, with no nutrition clause (#3905)', async () => {
       fetchMock.mockResolvedValue({
         ok: true,
         json: () =>
           Promise.resolve({ hits: [], page: 1, page_size: 20, count: 0 }),
       });
 
-      await searchOpenFoodFacts('whole milk');
+      await searchOpenFoodFacts('arista');
 
-      const { q } = JSON.parse(fetchMock.mock.calls[0][1].body);
-      expect([...queryFieldNames(nutritionClauseOf(q))].sort()).toEqual(
-        [
-          'nutriments.energy-kcal_100g',
-          'nutriments.energy-kj_100g',
-          'nutriments.proteins_100g',
-          'nutriments.carbohydrates_100g',
-          'nutriments.fat_100g',
-          'serving_quantity',
-          'nutrition_data_per',
-        ].sort()
-      );
-    });
-
-    it('keeps products declared per serving as search candidates', async () => {
-      fetchMock.mockResolvedValue({
-        ok: true,
-        json: () =>
-          Promise.resolve({ hits: [], page: 1, page_size: 20, count: 0 }),
-      });
-
-      await searchOpenFoodFacts('yogurt');
-
-      const { q } = JSON.parse(fetchMock.mock.calls[0][1].body);
-      const clause = nutritionClauseOf(q);
-      // The serving branch is one alternative of the outer OR group, not a
-      // condition every product must meet.
-      expect(clause.startsWith('((')).toBe(true);
-      expect(
-        clause.endsWith(
-          ' OR (serving_quantity:[0.000001 TO *] AND nutrition_data_per:serving))'
-        )
-      ).toBe(true);
+      const body: string = fetchMock.mock.calls[0][1].body;
+      expect(JSON.parse(body).q).toBe('arista');
+      expect(body).not.toContain(PREVIOUS_NUTRITION_SEARCH_CLAUSE);
+      expect(body).not.toContain('nutriments.');
+      expect(body).not.toContain('nutrition_data_per');
     });
 
     it('returns products when Search-a-licious refuses fields missing from its index (#3760)', async () => {
@@ -1150,7 +1135,7 @@ describe('openFoodFactsService', () => {
 
         const result = await searchOpenFoodFacts('Kirkland bagel');
 
-        expect(searchQueries()[1]).toMatch(/^brands:kirkland bagel /);
+        expect(searchQueries()[1]).toMatch(/^brands:kirkland bagel$/);
         expect(result.products.map((product) => product.code)).toEqual([
           'bagel',
           'named',
@@ -1172,8 +1157,8 @@ describe('openFoodFactsService', () => {
         const result = await searchOpenFoodFacts('bagel kirkland');
 
         expect(searchQueries().slice(1)).toEqual([
-          expect.stringMatching(/^brands:bagel kirkland /),
-          expect.stringMatching(/^brands:kirkland bagel /),
+          expect.stringMatching(/^brands:bagel kirkland$/),
+          expect.stringMatching(/^brands:kirkland bagel$/),
         ]);
         expect(result.products.map((product) => product.code)).toEqual([
           'bagel',
@@ -1189,7 +1174,7 @@ describe('openFoodFactsService', () => {
 
         await searchOpenFoodFacts('kirkland:* (bagel)');
 
-        expect(searchQueries()[1]).toMatch(/^brands:kirkland bagel /);
+        expect(searchQueries()[1]).toMatch(/^brands:kirkland bagel$/);
       });
 
       it('does not ask again when a hit already has every word', async () => {
@@ -1309,7 +1294,7 @@ describe('openFoodFactsService', () => {
         }
       });
 
-      it('sends the same nutrition clause on every Search-a-licious request', async () => {
+      it('sends no nutrition clause on the brand retries either', async () => {
         fetchMock
           .mockResolvedValueOnce(hitsResponse([namedKirkland]))
           .mockResolvedValueOnce(hitsResponse([]))
@@ -1320,8 +1305,14 @@ describe('openFoodFactsService', () => {
 
         const queries = searchQueries();
         expect(queries).toHaveLength(3);
+        expect(queries).toEqual([
+          'bagel kirkland',
+          'brands:bagel kirkland',
+          'brands:kirkland bagel',
+        ]);
         for (const query of queries) {
-          expect(query.endsWith(` ${CORE_NUTRITION_SEARCH_CLAUSE}`)).toBe(true);
+          expect(query).not.toContain(PREVIOUS_NUTRITION_SEARCH_CLAUSE);
+          expect(query).not.toContain('nutriments.');
         }
       });
 
@@ -1342,6 +1333,356 @@ describe('openFoodFactsService', () => {
           'Everything Bagel',
           'Kirkland',
         ]);
+      });
+    });
+
+    describe('nutrition only on the full record (#3905)', () => {
+      const NUTRITION = { 'energy-kcal_100g': 242, proteins_100g: 0 };
+      const PRODUCT_URL = /\/api\/v2\/product\/([^.]+)\.json/;
+      const indexHit = (code: string, nutriments?: object) => ({
+        code,
+        product_name: `Arista ${code}`,
+        ...(nutriments ? { nutriments } : {}),
+      });
+      const fullRecord = (code: string, nutriments: object = NUTRITION) => ({
+        code,
+        product_name: `Arista ${code}`,
+        serving_quantity: 30,
+        nutriments,
+      });
+      const json = (body: unknown) => ({
+        ok: true,
+        status: 200,
+        json: () => Promise.resolve(body),
+      });
+      const productRequests = () =>
+        fetchMock.mock.calls
+          .map(([url]) => String(url).match(PRODUCT_URL)?.[1])
+          .filter((code): code is string => code !== undefined);
+
+      /**
+       * Routes the mocked fetch by endpoint: the search answers `hits`, the
+       * bulk fetch answers `bulk` (or fails when null), and a product lookup
+       * goes to `lookup`.
+       */
+      const routeFetch = ({
+        hits,
+        bulk,
+        lookup = async (code: string) =>
+          json({ status: 1, product: fullRecord(code) }),
+      }: {
+        hits: object[];
+        bulk: object[] | null;
+        lookup?: (code: string, init?: RequestInit) => Promise<unknown>;
+      }) =>
+        fetchMock.mockImplementation(
+          async (url: string, init?: RequestInit) => {
+            if (url === SEARCH_A_LICIOUS_URL) {
+              return json({
+                hits,
+                page: 1,
+                page_size: 20,
+                count: hits.length,
+              });
+            }
+            if (url.includes('/api/v2/search?code=')) {
+              return bulk
+                ? json({ products: bulk })
+                : { ok: false, status: 503 };
+            }
+            const code = url.match(PRODUCT_URL)?.[1];
+            if (code) return lookup(code, init);
+            throw new Error(`Unexpected request: ${url}`);
+          }
+        );
+
+      it('keeps a hit whose index entry has nutrition', async () => {
+        routeFetch({
+          hits: [indexHit('indexed', NUTRITION)],
+          bulk: [fullRecord('indexed')],
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'indexed',
+        ]);
+        expect(productRequests()).toEqual([]);
+      });
+
+      it('keeps a hit whose nutrition is only on the full record', async () => {
+        routeFetch({
+          hits: [indexHit('record-only')],
+          bulk: [fullRecord('record-only')],
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products).toEqual([
+          expect.objectContaining({
+            code: 'record-only',
+            serving_quantity: 30,
+            nutriments: NUTRITION,
+          }),
+        ]);
+        expect(result.products[0][PARTIAL_SERVING_DATA]).toBeUndefined();
+        // The bulk fetch judged it: no per-code lookup.
+        expect(productRequests()).toEqual([]);
+      });
+
+      it('drops a hit with no nutrition anywhere', async () => {
+        routeFetch({
+          hits: [indexHit('kept', NUTRITION), indexHit('empty')],
+          bulk: [
+            fullRecord('kept'),
+            fullRecord('empty', { 'added-sugars_100g': 0 }),
+          ],
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'kept',
+        ]);
+        // A full record that fails the check is a verdict, not a gap.
+        expect(productRequests()).toEqual([]);
+      });
+
+      it('drops a looked-up hit whose full record has no nutrition', async () => {
+        routeFetch({
+          hits: [indexHit('empty')],
+          bulk: null,
+          lookup: async (code) =>
+            json({ status: 1, product: fullRecord(code, {}) }),
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products).toEqual([]);
+        expect(productRequests()).toEqual(['empty']);
+      });
+
+      it('looks the first unjudged hit up by code when the bulk fetch fails', async () => {
+        routeFetch({
+          hits: [
+            indexHit('indexed', NUTRITION),
+            indexHit('lookup-1'),
+            indexHit('lookup-2'),
+          ],
+          bulk: null,
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'indexed',
+          'lookup-1',
+        ]);
+        expect(result.products[1]).toEqual(
+          expect.objectContaining({ serving_quantity: 30 })
+        );
+        // A hit the index already judged is skipped; only the first hit it
+        // could not judge is looked up, once, through the shared
+        // product-read permit. The second is dropped unjudged.
+        expect(productRequests()).toEqual(['lookup-1']);
+        expect(withOpenFoodFactsProductReadPermit).toHaveBeenCalledTimes(1);
+      });
+
+      it('looks up a hit the bulk fetch left out', async () => {
+        routeFetch({
+          hits: [indexHit('returned'), indexHit('missing')],
+          bulk: [fullRecord('returned')],
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'returned',
+          'missing',
+        ]);
+        expect(productRequests()).toEqual(['missing']);
+      });
+
+      it('makes at most 1 lookup per search and drops the rest', async () => {
+        const codes = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7'];
+        routeFetch({ hits: codes.map((code) => indexHit(code)), bulk: null });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(productRequests()).toEqual(['c1']);
+        expect(result.products.map((product) => product.code)).toEqual(['c1']);
+        // Search, bulk fetch, one lookup; no second lookup.
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(withOpenFoodFactsProductReadPermit).toHaveBeenCalledTimes(1);
+      });
+
+      it('drops a hit whose lookup times out after 4 seconds', async () => {
+        const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+        const lookupTimeouts: number[] = [];
+        // Shorten only the lookup deadline, so the test does not wait 4 s.
+        const timeoutSpy = vi
+          .spyOn(AbortSignal, 'timeout')
+          .mockImplementation((ms: number) => {
+            if (ms <= 4_000) {
+              lookupTimeouts.push(ms);
+              return realTimeout(5);
+            }
+            return realTimeout(ms);
+          });
+        try {
+          routeFetch({
+            hits: [indexHit('slow'), indexHit('indexed', NUTRITION)],
+            bulk: null,
+            lookup: (_code, init) =>
+              new Promise((_resolve, reject) => {
+                init?.signal?.addEventListener('abort', () =>
+                  reject(init.signal?.reason)
+                );
+              }),
+          });
+
+          const result = await searchOpenFoodFacts('arista');
+
+          expect(result.products.map((product) => product.code)).toEqual([
+            'indexed',
+          ]);
+          expect(productRequests()).toEqual(['slow']);
+          expect(lookupTimeouts).toHaveLength(1);
+          expect(lookupTimeouts[0]).toBeGreaterThanOrEqual(3_990);
+          expect(lookupTimeouts[0]).toBeLessThanOrEqual(4_000);
+        } finally {
+          timeoutSpy.mockRestore();
+        }
+      });
+
+      it.each([
+        ['an HTTP error', async () => ({ ok: false, status: 500 })],
+        [
+          'a network error',
+          async () => {
+            throw new Error('socket closed');
+          },
+        ],
+        [
+          'a not-found answer',
+          async () => json({ status: 0, status_verbose: 'product not found' }),
+        ],
+        ['a malformed body', async () => json(null)],
+      ])(
+        'drops a hit whose lookup gets %s and still answers',
+        async (_case, lookup) => {
+          routeFetch({
+            hits: [indexHit('broken'), indexHit('indexed', NUTRITION)],
+            bulk: null,
+            lookup,
+          });
+
+          const result = await searchOpenFoodFacts('arista');
+
+          expect(result.products.map((product) => product.code)).toEqual([
+            'indexed',
+          ]);
+          expect(productRequests()).toEqual(['broken']);
+        }
+      );
+
+      it('drops a hit when the product-read permit is busy', async () => {
+        vi.mocked(withOpenFoodFactsProductReadPermit).mockRejectedValue(
+          new OpenFoodFactsProductReadRateLimitError(4_000)
+        );
+        routeFetch({
+          hits: [indexHit('waiting'), indexHit('indexed', NUTRITION)],
+          bulk: null,
+        });
+
+        const result = await searchOpenFoodFacts('arista');
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'indexed',
+        ]);
+        expect(productRequests()).toEqual([]);
+        const skipped = vi
+          .mocked(log)
+          .mock.calls.filter(([, message]) =>
+            String(message).includes('search lookup of "waiting" skipped')
+          );
+        expect(skipped.map(([level]) => level)).toEqual(['debug']);
+      });
+
+      it('logs a failed lookup as a warning', async () => {
+        routeFetch({
+          hits: [indexHit('broken'), indexHit('indexed', NUTRITION)],
+          bulk: null,
+          lookup: async () => ({ ok: false, status: 500 }),
+        });
+
+        await searchOpenFoodFacts('arista');
+
+        const skipped = vi
+          .mocked(log)
+          .mock.calls.filter(([, message]) =>
+            String(message).includes('search lookup of "broken" skipped')
+          );
+        expect(skipped.map(([level]) => level)).toEqual(['warn']);
+      });
+
+      it.each([
+        ['an HTTP 404', async () => ({ ok: false, status: 404 })],
+        [
+          'a not-found body',
+          async () => json({ status: 0, status_verbose: 'product not found' }),
+        ],
+      ])(
+        'sends one request per lookup and drops the hit after %s',
+        async (_case, lookup) => {
+          // The product endpoint normalizes barcodes, so a 12-digit UPC-A is
+          // never retried as its EAN-13 sibling: one lookup, one request.
+          routeFetch({
+            hits: [indexHit('123456789012')],
+            bulk: null,
+            lookup,
+          });
+
+          const result = await searchOpenFoodFacts('arista');
+
+          expect(productRequests()).toEqual(['123456789012']);
+          expect(result.products).toEqual([]);
+        }
+      );
+
+      it('sends lookups without the session cookie and never invalidates it', async () => {
+        vi.mocked(resolveOpenFoodFactsProvider).mockResolvedValue({
+          session: 'SESS_TOKEN',
+          baseUrl: DEFAULT_OFF_BASE_URL,
+        } as Awaited<ReturnType<typeof resolveOpenFoodFactsProvider>>);
+        routeFetch({
+          hits: [indexHit('signed-in'), indexHit('indexed', NUTRITION)],
+          bulk: [],
+          lookup: async () => ({ ok: false, status: 503 }),
+        });
+
+        const result = await searchOpenFoodFacts(
+          'arista',
+          1,
+          'en',
+          'user-A',
+          'prov-1'
+        );
+
+        expect(result.products.map((product) => product.code)).toEqual([
+          'indexed',
+        ]);
+        const lookupCalls = fetchMock.mock.calls.filter(([url]) =>
+          PRODUCT_URL.test(String(url))
+        );
+        // The session is live: the bulk fetch still carries it.
+        const bulkCall = fetchMock.mock.calls.find(([url]) =>
+          String(url).includes('/api/v2/search?code=')
+        );
+        expect(bulkCall?.[1].headers.Cookie).toBe('session=SESS_TOKEN');
+        expect(lookupCalls).toHaveLength(1);
+        expect(lookupCalls[0][1].headers.Cookie).toBeUndefined();
+        expect(invalidateOpenFoodFactsSession).not.toHaveBeenCalled();
       });
     });
   });
