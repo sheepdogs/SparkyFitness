@@ -547,10 +547,11 @@ async function runWithConcurrency<T>(
 }
 
 /**
- * Fetches one search hit's full record by code, then by its UPC-A/EAN-13
- * sibling when the first form is not found, all within one lookup timeout.
- * Any failure (HTTP error, timeout, a busy product-read permit, a bad body)
- * answers null so the hit is dropped and the search goes on.
+ * Fetches one search hit's full record by code, in one request. The product
+ * endpoint normalizes the barcode itself (a 12-digit UPC-A answers with its
+ * stored EAN-13 record), so no sibling form is tried. Any failure (HTTP
+ * error, timeout, a busy product-read permit, a bad body) answers null so
+ * the hit is dropped and the search goes on.
  */
 async function lookupSearchHitByCode(
   code: string,
@@ -563,35 +564,28 @@ async function lookupSearchHitByCode(
     baseUrl: string;
   }
 ): Promise<OffProduct | null> {
-  const deadline = Date.now() + OFF_SEARCH_LOOKUP_TIMEOUT_MS;
   try {
-    // Product Opener may store the product under the sibling barcode form
-    // that Search-a-licious did not index, as the bulk fetch allows for.
-    for (const lookupCode of [code, ...offCodeAliases(code)]) {
-      const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) break;
-      const response = await fetchOpenFoodFacts(
-        `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(lookupCode)}.json?fields=${fieldsParam}&lc=${language}`,
-        {
-          ...requestContext,
-          // A background read must not invalidate the person's Open Food
-          // Facts session on a 429/5xx; product reads need no session.
-          sessionCookie: null,
-          timeoutMs: remainingMs,
-          rateLimitProductRead: true,
-        }
+    const response = await fetchOpenFoodFacts(
+      `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(code)}.json?fields=${fieldsParam}&lc=${language}`,
+      {
+        ...requestContext,
+        // A background read must not invalidate the person's Open Food
+        // Facts session on a 429/5xx; product reads need no session.
+        sessionCookie: null,
+        timeoutMs: OFF_SEARCH_LOOKUP_TIMEOUT_MS,
+        rateLimitProductRead: true,
+      }
+    );
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new Error(
+        `OpenFoodFacts product lookup failed (HTTP ${response.status})`
       );
-      if (response.status === 404) continue;
-      if (!response.ok) {
-        throw new Error(
-          `OpenFoodFacts product lookup failed (HTTP ${response.status})`
-        );
-      }
-      const data: unknown = await response.json();
-      if (isRecord(data) && data.status === 1 && isRecord(data.product)) {
-        const product = data.product as OffProduct;
-        return hasUsableOffCoreNutrition(product) ? product : null;
-      }
+    }
+    const data: unknown = await response.json();
+    if (isRecord(data) && data.status === 1 && isRecord(data.product)) {
+      const product = data.product as OffProduct;
+      if (hasUsableOffCoreNutrition(product)) return product;
     }
   } catch (error) {
     // A busy permit is expected while another product read holds it.
