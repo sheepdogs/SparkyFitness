@@ -19,6 +19,7 @@ import {
 } from '../../utils/foodUtils.js';
 import {
   OPENFOODFACTS_INTERACTIVE_PRODUCT_READ_MAX_WAIT_MS,
+  OpenFoodFactsProductReadRateLimitError,
   withOpenFoodFactsProductReadPermit,
 } from '../../services/openFoodFactsProductReadRateLimitService.js';
 const { name, version } = package$0;
@@ -107,22 +108,15 @@ const OFF_CORE_NUTRIENT_SERVING_KEYS = [
   'carbohydrates_serving',
   'fat_serving',
 ] as const;
-// Search-a-licious rejects the whole query when it names a field missing from
-// its index, and the public index no longer has nutriments.energy_100g or any
-// nutriments.*_serving field. This clause is only a pre-filter on the fields
-// it still has; the exact per-document rule still runs in
-// hasUsableOffCoreNutrition after hydration.
-const OFF_CORE_NUTRIENT_100G_SEARCH_KEYS = [
-  'energy-kcal_100g',
-  'energy-kj_100g',
-  'proteins_100g',
-  'carbohydrates_100g',
-  'fat_100g',
-] as const;
-const OFF_CORE_NUTRIENT_100G_SEARCH_CLAUSE = `(${OFF_CORE_NUTRIENT_100G_SEARCH_KEYS.map(
-  (key) => `nutriments.${key}:*`
-).join(' OR ')})`;
-const OFF_CORE_NUTRITION_SEARCH_CLAUSE = `(${OFF_CORE_NUTRIENT_100G_SEARCH_CLAUSE} OR (serving_quantity:[0.000001 TO *] AND nutrition_data_per:serving))`;
+// The search query carries no nutrition filter: the Search-a-licious index
+// can lack nutrition that the product record has (#3905). Each hit is judged
+// on its full record instead. When the bulk fetch does not return a hit's
+// record and the index has no usable nutrition either, the first such hit is
+// fetched by code. That read takes the server-wide product-read permit (one
+// read per 5 s), so a second lookup in the same search would only find it
+// busy; one is the most that can succeed. Other unjudged hits, and a hit whose
+// lookup fails, are left out, and the search still answers.
+const OFF_SEARCH_LOOKUP_TIMEOUT_MS = 4_000;
 const LEGACY_SEARCH_BATCH_SIZE = 100;
 const LEGACY_SEARCH_MAX_BATCHES = 10;
 
@@ -427,8 +421,9 @@ function indexOnlyProduct(hit: SearchALiciousHit): OffProduct {
 }
 
 /**
- * Refreshes ranked hits in one Product Opener bulk request while preserving
- * every original hit when hydration is partial or unavailable.
+ * Refreshes ranked hits in one Product Opener bulk request, then looks up by
+ * code the first hit it could not judge. Every hit is returned in order;
+ * the caller drops those still without usable nutrition.
  */
 async function hydrateSearchHits(
   hits: SearchALiciousHit[],
@@ -475,9 +470,9 @@ async function hydrateSearchHits(
     );
     currentProducts = batchData.products;
   } catch (error) {
-    // Search-a-licious already returned complete product records. Hydration is
-    // only a freshness improvement, so a separate Product Opener outage must
-    // not turn a successful search into an error or a rate-limited fan-out.
+    // A Product Opener outage must not turn a successful search into an
+    // error. Hits the index already shows nutrition for are kept as they are;
+    // the first of the rest gets the per-code lookup below.
     log('warn', 'OpenFoodFacts bulk hydration unavailable:', error);
   }
 
@@ -494,7 +489,7 @@ async function hydrateSearchHits(
     offCodeAliases(code)
       .map((alias) => productsByCode.get(alias))
       .find((product) => product !== undefined);
-  return hits.map((hit) => {
+  const products = hits.map((hit) => {
     const code = String(hit.code || '').trim();
     const currentProduct = code ? lookupProduct(code) : undefined;
 
@@ -505,6 +500,80 @@ async function hydrateSearchHits(
       ? currentProduct
       : indexOnlyProduct(hit);
   });
+
+  // A hit whose full record the bulk fetch did not return, and whose index
+  // entry has no usable nutrition, cannot be judged yet. Look the first one
+  // up by code, in ranked order; the others stay unjudged and are dropped.
+  const lookupIndex = hits.findIndex((hit, index) => {
+    const code = String(hit.code || '').trim();
+    return (
+      code.length > 0 &&
+      lookupProduct(code) === undefined &&
+      !hasUsableOffCoreNutrition(products[index])
+    );
+  });
+  if (lookupIndex !== -1) {
+    const product = await lookupSearchHitByCode(
+      String(hits[lookupIndex].code).trim(),
+      fieldsParam,
+      language,
+      requestContext
+    );
+    if (product) products[lookupIndex] = product;
+  }
+  return products;
+}
+
+/**
+ * Fetches one search hit's full record by code, in one request. The product
+ * endpoint normalizes the barcode itself (a 12-digit UPC-A answers with its
+ * stored EAN-13 record), so no sibling form is tried. Any failure (HTTP
+ * error, timeout, a busy product-read permit, a bad body) answers null so
+ * the hit is dropped and the search goes on.
+ */
+async function lookupSearchHitByCode(
+  code: string,
+  fieldsParam: string,
+  language: string,
+  requestContext: {
+    authenticatedUserId?: string;
+    providerId?: string;
+    sessionCookie: string | null;
+    baseUrl: string;
+  }
+): Promise<OffProduct | null> {
+  try {
+    const response = await fetchOpenFoodFacts(
+      `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(code)}.json?fields=${fieldsParam}&lc=${language}`,
+      {
+        ...requestContext,
+        // A lookup the person did not ask for must not invalidate their Open
+        // Food Facts session on a 429/5xx; product reads need no session.
+        sessionCookie: null,
+        timeoutMs: OFF_SEARCH_LOOKUP_TIMEOUT_MS,
+        rateLimitProductRead: true,
+      }
+    );
+    if (response.status === 404) return null;
+    if (!response.ok) {
+      throw new Error(
+        `OpenFoodFacts product lookup failed (HTTP ${response.status})`
+      );
+    }
+    const data: unknown = await response.json();
+    if (isRecord(data) && data.status === 1 && isRecord(data.product)) {
+      const product = data.product as OffProduct;
+      if (hasUsableOffCoreNutrition(product)) return product;
+    }
+  } catch (error) {
+    // A busy permit is expected while another product read holds it.
+    const level =
+      error instanceof OpenFoodFactsProductReadRateLimitError
+        ? 'debug'
+        : 'warn';
+    log(level, `OpenFoodFacts search lookup of "${code}" skipped:`, error);
+  }
+  return null;
 }
 
 /** Builds pagination that respects inexact counts and the 10,000-hit window. */
@@ -542,7 +611,7 @@ function getSearchALiciousPagination(
 }
 
 /** Searches either public Search-a-licious or a custom legacy OFF provider. */
-/** One Search-a-licious request for free text plus the core-nutrition filter. */
+/** One Search-a-licious request for the free text, with no nutrition filter. */
 async function requestSearchALicious(
   text: string,
   page: number,
@@ -561,10 +630,9 @@ async function requestSearchALicious(
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        // Search-a-licious treats adjacent free-text and field clauses as
-        // required terms. Grouping the free text itself (or inserting AND
-        // after a multi-word phrase) currently yields an empty result set.
-        q: `${text} ${OFF_CORE_NUTRITION_SEARCH_CLAUSE}`,
+        // No nutrition clause: the index can lack nutrition the product
+        // record has (#3905), so hydrateSearchHits judges each hit instead.
+        q: text,
         page,
         page_size: pageSize,
         boost_phrase: true,
