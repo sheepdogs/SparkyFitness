@@ -19,6 +19,7 @@ import {
 } from '../../utils/foodUtils.js';
 import {
   OPENFOODFACTS_INTERACTIVE_PRODUCT_READ_MAX_WAIT_MS,
+  OpenFoodFactsProductReadRateLimitError,
   withOpenFoodFactsProductReadPermit,
 } from '../../services/openFoodFactsProductReadRateLimitService.js';
 const { name, version } = package$0;
@@ -566,16 +567,13 @@ async function lookupSearchHitByCode(
     }
   } catch (error) {
     // A busy permit is expected while another product read holds it.
-    const level = isProductReadRateLimitError(error) ? 'debug' : 'warn';
+    const level =
+      error instanceof OpenFoodFactsProductReadRateLimitError
+        ? 'debug'
+        : 'warn';
     log(level, `OpenFoodFacts search lookup of "${code}" skipped:`, error);
   }
   return null;
-}
-
-function isProductReadRateLimitError(error: unknown): boolean {
-  return (
-    isRecord(error) && error.code === 'OPENFOODFACTS_PRODUCT_READ_RATE_LIMIT'
-  );
 }
 
 /** Builds pagination that respects inexact counts and the 10,000-hit window. */

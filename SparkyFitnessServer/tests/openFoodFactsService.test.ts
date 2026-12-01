@@ -11,7 +11,10 @@ import {
   searchOpenFoodFactsByBarcodeFields,
 } from '../integrations/openfoodfacts/openFoodFactsService.js';
 import { PARTIAL_SERVING_DATA } from '../utils/foodRanking.js';
-import { withOpenFoodFactsProductReadPermit } from '../services/openFoodFactsProductReadRateLimitService.js';
+import {
+  OpenFoodFactsProductReadRateLimitError,
+  withOpenFoodFactsProductReadPermit,
+} from '../services/openFoodFactsProductReadRateLimitService.js';
 import { log } from '../config/logging.js';
 
 vi.mock('../config/logging.js', async (importOriginal) => ({
@@ -25,12 +28,17 @@ vi.mock('../integrations/openfoodfacts/openFoodFactsAuth.js', () => ({
   resolveOffFetch: vi.fn(async () => fetch),
   DEFAULT_OFF_BASE_URL: 'https://world.openfoodfacts.org',
 }));
-vi.mock('../services/openFoodFactsProductReadRateLimitService.js', () => ({
-  OPENFOODFACTS_INTERACTIVE_PRODUCT_READ_MAX_WAIT_MS: 5_250,
-  withOpenFoodFactsProductReadPermit: vi.fn(
-    (operation: () => Promise<unknown>) => operation()
-  ),
-}));
+vi.mock(
+  '../services/openFoodFactsProductReadRateLimitService.js',
+  async (importOriginal) => ({
+    ...(await importOriginal<
+      typeof import('../services/openFoodFactsProductReadRateLimitService.js')
+    >()),
+    withOpenFoodFactsProductReadPermit: vi.fn(
+      (operation: () => Promise<unknown>) => operation()
+    ),
+  })
+);
 
 const fetchMock = vi.fn();
 global.fetch = fetchMock;
@@ -1579,12 +1587,8 @@ describe('openFoodFactsService', () => {
       );
 
       it('drops a hit when the product-read permit is busy', async () => {
-        // Same shape as OpenFoodFactsProductReadRateLimitError (the module is mocked).
         vi.mocked(withOpenFoodFactsProductReadPermit).mockRejectedValue(
-          Object.assign(new Error('busy'), {
-            code: 'OPENFOODFACTS_PRODUCT_READ_RATE_LIMIT',
-            status: 429,
-          })
+          new OpenFoodFactsProductReadRateLimitError(4_000)
         );
         routeFetch({
           hits: [indexHit('waiting'), indexHit('indexed', NUTRITION)],
