@@ -569,8 +569,8 @@ async function lookupSearchHitByCode(
       `${requestContext.baseUrl}/api/v2/product/${encodeURIComponent(code)}.json?fields=${fieldsParam}&lc=${language}`,
       {
         ...requestContext,
-        // A background read must not invalidate the person's Open Food
-        // Facts session on a 429/5xx; product reads need no session.
+        // A lookup the person did not ask for must not invalidate their Open
+        // Food Facts session on a 429/5xx; product reads need no session.
         sessionCookie: null,
         timeoutMs: OFF_SEARCH_LOOKUP_TIMEOUT_MS,
         rateLimitProductRead: true,
