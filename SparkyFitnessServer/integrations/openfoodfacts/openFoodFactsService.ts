@@ -110,11 +110,11 @@ const OFF_CORE_NUTRIENT_SERVING_KEYS = [
 // The search query carries no nutrition filter: the Search-a-licious index
 // can lack nutrition that the product record has (#3905). Each hit is judged
 // on its full record instead. When the bulk fetch does not return a hit's
-// record and the index has no usable nutrition either, that record is fetched
-// by code, within these limits; a hit past the cap or whose lookup fails is
-// left out, and the search still answers.
-const OFF_SEARCH_LOOKUP_MAX_PER_SEARCH = 5;
-const OFF_SEARCH_LOOKUP_CONCURRENCY = 3;
+// record and the index has no usable nutrition either, the first such hit is
+// fetched by code. That read takes the server-wide product-read permit (one
+// read per 5 s), so a second lookup in the same search would only find it
+// busy; one is the most that can succeed. Other unjudged hits, and a hit whose
+// lookup fails, are left out, and the search still answers.
 const OFF_SEARCH_LOOKUP_TIMEOUT_MS = 4_000;
 const LEGACY_SEARCH_BATCH_SIZE = 100;
 const LEGACY_SEARCH_MAX_BATCHES = 10;
@@ -421,7 +421,7 @@ function indexOnlyProduct(hit: SearchALiciousHit): OffProduct {
 
 /**
  * Refreshes ranked hits in one Product Opener bulk request, then looks up by
- * code (capped) the hits it could not judge. Every hit is returned in order;
+ * code the first hit it could not judge. Every hit is returned in order;
  * the caller drops those still without usable nutrition.
  */
 async function hydrateSearchHits(
@@ -471,7 +471,7 @@ async function hydrateSearchHits(
   } catch (error) {
     // A Product Opener outage must not turn a successful search into an
     // error. Hits the index already shows nutrition for are kept as they are;
-    // the rest get the capped per-code lookups below.
+    // the first of the rest gets the per-code lookup below.
     log('warn', 'OpenFoodFacts bulk hydration unavailable:', error);
   }
 
@@ -501,49 +501,26 @@ async function hydrateSearchHits(
   });
 
   // A hit whose full record the bulk fetch did not return, and whose index
-  // entry has no usable nutrition, cannot be judged yet. Look the first few
+  // entry has no usable nutrition, cannot be judged yet. Look the first one
   // up by code, in ranked order; the others stay unjudged and are dropped.
-  const lookupIndexes = hits
-    .map((hit, index) => ({ code: String(hit.code || '').trim(), index }))
-    .filter(
-      ({ code, index }) =>
-        code.length > 0 &&
-        lookupProduct(code) === undefined &&
-        !hasUsableOffCoreNutrition(products[index])
-    )
-    .slice(0, OFF_SEARCH_LOOKUP_MAX_PER_SEARCH);
-  await runWithConcurrency(
-    lookupIndexes,
-    OFF_SEARCH_LOOKUP_CONCURRENCY,
-    async ({ code, index }) => {
-      const product = await lookupSearchHitByCode(
-        code,
-        fieldsParam,
-        language,
-        requestContext
-      );
-      if (product) products[index] = product;
-    }
-  );
+  const lookupIndex = hits.findIndex((hit, index) => {
+    const code = String(hit.code || '').trim();
+    return (
+      code.length > 0 &&
+      lookupProduct(code) === undefined &&
+      !hasUsableOffCoreNutrition(products[index])
+    );
+  });
+  if (lookupIndex !== -1) {
+    const product = await lookupSearchHitByCode(
+      String(hits[lookupIndex].code).trim(),
+      fieldsParam,
+      language,
+      requestContext
+    );
+    if (product) products[lookupIndex] = product;
+  }
   return products;
-}
-
-/** Runs `worker` over `items` with at most `limit` calls in flight. */
-async function runWithConcurrency<T>(
-  items: T[],
-  limit: number,
-  worker: (item: T) => Promise<void>
-): Promise<void> {
-  let next = 0;
-  const runners = Array.from(
-    { length: Math.min(limit, items.length) },
-    async () => {
-      while (next < items.length) {
-        await worker(items[next++]);
-      }
-    }
-  );
-  await Promise.all(runners);
 }
 
 /**

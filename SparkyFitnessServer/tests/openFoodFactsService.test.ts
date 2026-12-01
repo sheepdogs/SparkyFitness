@@ -1454,11 +1454,11 @@ describe('openFoodFactsService', () => {
         expect(productRequests()).toEqual(['empty']);
       });
 
-      it('looks hits up by code when the bulk fetch fails', async () => {
+      it('looks the first unjudged hit up by code when the bulk fetch fails', async () => {
         routeFetch({
           hits: [
-            indexHit('lookup-1'),
             indexHit('indexed', NUTRITION),
+            indexHit('lookup-1'),
             indexHit('lookup-2'),
           ],
           bulk: null,
@@ -1467,17 +1467,17 @@ describe('openFoodFactsService', () => {
         const result = await searchOpenFoodFacts('arista');
 
         expect(result.products.map((product) => product.code)).toEqual([
-          'lookup-1',
           'indexed',
-          'lookup-2',
+          'lookup-1',
         ]);
-        expect(result.products[0]).toEqual(
+        expect(result.products[1]).toEqual(
           expect.objectContaining({ serving_quantity: 30 })
         );
-        // Only the hits the index could not judge are looked up, each once,
-        // through the shared product-read permit.
-        expect(productRequests()).toEqual(['lookup-1', 'lookup-2']);
-        expect(withOpenFoodFactsProductReadPermit).toHaveBeenCalledTimes(2);
+        // A hit the index already judged is skipped; only the first hit it
+        // could not judge is looked up, once, through the shared
+        // product-read permit. The second is dropped unjudged.
+        expect(productRequests()).toEqual(['lookup-1']);
+        expect(withOpenFoodFactsProductReadPermit).toHaveBeenCalledTimes(1);
       });
 
       it('looks up a hit the bulk fetch left out', async () => {
@@ -1495,61 +1495,17 @@ describe('openFoodFactsService', () => {
         expect(productRequests()).toEqual(['missing']);
       });
 
-      it('makes at most 5 lookups per search and drops the rest', async () => {
+      it('makes at most 1 lookup per search and drops the rest', async () => {
         const codes = ['c1', 'c2', 'c3', 'c4', 'c5', 'c6', 'c7'];
         routeFetch({ hits: codes.map((code) => indexHit(code)), bulk: null });
 
         const result = await searchOpenFoodFacts('arista');
 
-        expect(productRequests()).toEqual(['c1', 'c2', 'c3', 'c4', 'c5']);
-        expect(result.products.map((product) => product.code)).toEqual([
-          'c1',
-          'c2',
-          'c3',
-          'c4',
-          'c5',
-        ]);
-        // Search, bulk fetch, five lookups; no sixth request.
-        expect(fetchMock).toHaveBeenCalledTimes(7);
-      });
-
-      it('runs at most 3 lookups at a time', async () => {
-        const codes = ['c1', 'c2', 'c3', 'c4', 'c5'];
-        const pending: Array<() => void> = [];
-        let inFlight = 0;
-        let maxInFlight = 0;
-        routeFetch({
-          hits: codes.map((code) => indexHit(code)),
-          bulk: null,
-          lookup: (code) => {
-            inFlight += 1;
-            maxInFlight = Math.max(maxInFlight, inFlight);
-            return new Promise((resolve) => {
-              pending.push(() => {
-                inFlight -= 1;
-                resolve(json({ status: 1, product: fullRecord(code) }));
-              });
-            });
-          },
-        });
-
-        const search = searchOpenFoodFacts('arista');
-
-        await vi.waitFor(() => expect(pending).toHaveLength(3));
-        // Give a fourth lookup every chance to start early.
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        expect(productRequests()).toEqual(['c1', 'c2', 'c3']);
-
-        pending.shift()?.();
-        await vi.waitFor(() => expect(productRequests()).toHaveLength(4));
-        while (pending.length > 0 || productRequests().length < 5) {
-          pending.shift()?.();
-          await new Promise((resolve) => setTimeout(resolve, 0));
-        }
-        const result = await search;
-
-        expect(maxInFlight).toBe(3);
-        expect(result.products).toHaveLength(5);
+        expect(productRequests()).toEqual(['c1']);
+        expect(result.products.map((product) => product.code)).toEqual(['c1']);
+        // Search, bulk fetch, one lookup; no second lookup.
+        expect(fetchMock).toHaveBeenCalledTimes(3);
+        expect(withOpenFoodFactsProductReadPermit).toHaveBeenCalledTimes(1);
       });
 
       it('drops a hit whose lookup times out after 4 seconds', async () => {
